@@ -33,6 +33,7 @@ from nipoppy.env import (
 from nipoppy.exceptions import (
     ConfigError,
     FileOperationError,
+    InvalidArgumentError,
     ReturnCode,
     WorkflowError,
 )
@@ -260,13 +261,12 @@ def test_init(args):
 def test_init_n_jobs_but_no_joblib(
     tmp_path: Path,
     mocker: pytest_mock.MockFixture,
-    caplog: pytest.LogCaptureFixture,
     reimport_joblib,
 ):
     """Test that an error is raised when joblib is not installed and n_jobs > 1."""
     dpath_root = tmp_path / "my_dataset"
     mocker.patch("nipoppy.workflows.pipeline.JOBLIB_INSTALLED", False)
-    with pytest.raises(SystemExit):
+    with pytest.raises(WorkflowError) as exc_info:
         PipelineWorkflow(
             dpath_root=dpath_root,
             pipeline_name="my_pipeline",
@@ -274,17 +274,10 @@ def test_init_n_jobs_but_no_joblib(
             _skip_logfile=True,
         )
 
-    assert any(
-        [
-            record.levelname == "ERROR"
-            and (
-                "An additional dependency is required to enable local parallelization "
-                "with --n-jobs. Install it with: pip install nipoppy[parallel]"
-            )
-            in record.message
-            for record in caplog.records
-        ]
-    )
+    assert (
+        "An additional dependency is required to enable local parallelization "
+        "with --n-jobs. Install it with: pip install nipoppy[parallel]"
+    ) in str(exc_info.value)
 
 
 def test_init_hpc_write_subcohort():
@@ -502,6 +495,25 @@ def test_invocation(
     assert workflow.invocation == invocation
 
 
+def test_invocation_json5(tmp_path: Path, workflow: PipelineWorkflow):
+    fpath_invocation = tmp_path / "invocation.json5"
+    fpath_invocation.write_text(
+        """
+// Leading comment
+{
+  /* Block comment */
+  "key1": "val1", // Inline comment
+  "key2": "val2",
+}
+""".strip()
+    )
+
+    workflow.pipeline_step_config.INVOCATION_FILE = fpath_invocation.name
+    workflow.dpath_pipeline_bundle = fpath_invocation.parent
+
+    assert workflow.invocation == {"key1": "val1", "key2": "val2"}
+
+
 def test_invocation_none(workflow: PipelineWorkflow):
     with pytest.raises(ConfigError, match="No invocation file specified for pipeline"):
         workflow.invocation
@@ -712,7 +724,7 @@ def test_get_pipeline_config_missing(
         / dname_pipelines
         / f"{pipeline_name}-{pipeline_version}"
     )
-    with pytest.raises(FileOperationError, match="Pipeline config file not found at"):
+    with pytest.raises(FileOperationError, match="File not found: .*/config.json"):
         workflow._get_pipeline_config(
             dpath_pipeline_bundle,
             pipeline_name=pipeline_name,
@@ -983,6 +995,18 @@ def test_run_setup_create_directories(workflow: PipelineWorkflow, dry_run: bool)
 
     # run again, should not fail even if directories already exist
     workflow.run_setup()
+
+
+def test_run_setup_check_filter_args_compatibility_called(
+    workflow: PipelineWorkflow,
+    mocker: pytest_mock.MockFixture,
+):
+    create_empty_dataset(workflow.study.layout.dpath_root)
+    mocked_check = mocker.patch.object(workflow, "_check_filter_args_compatibility")
+
+    workflow.run_setup()
+
+    mocked_check.assert_called_once_with()
 
 
 @pytest.mark.parametrize("show_progress", [True, False])
@@ -1341,6 +1365,81 @@ def test_log_summary_message_hpc(
     workflow._log_summary_message()
 
     assert expected_message in caplog.text
+
+
+@pytest.mark.parametrize(
+    "analysis_level,participant_id,session_id",
+    [
+        (AnalysisLevelType.participant_session, "01", "1"),
+        (AnalysisLevelType.participant_session, None, None),
+        (AnalysisLevelType.participant, "01", None),
+        (AnalysisLevelType.session, None, "1"),
+        (AnalysisLevelType.group, None, None),
+    ],
+)
+def test_check_filter_args_compatibility(
+    analysis_level, participant_id, session_id, workflow: PipelineWorkflow
+):
+    workflow.pipeline_step_config.ANALYSIS_LEVEL = analysis_level
+    workflow.participant_id = participant_id
+    workflow.session_id = session_id
+
+    workflow._check_filter_args_compatibility()
+
+
+@pytest.mark.parametrize(
+    "analysis_level,participant_id,session_id,expected_message",
+    [
+        (
+            AnalysisLevelType.group,
+            "01",
+            None,
+            "The --participant-id flag(s) are given, "
+            "but the pipeline is run at the group level",
+        ),
+        (
+            AnalysisLevelType.group,
+            None,
+            "1",
+            "The --session-id flag(s) are given, "
+            "but the pipeline is run at the group level",
+        ),
+        (
+            AnalysisLevelType.group,
+            "01",
+            "1",
+            "The --participant-id and --session-id flag(s) are given, "
+            "but the pipeline is run at the group level",
+        ),
+        (
+            AnalysisLevelType.session,
+            "01",
+            None,
+            "The --participant-id flag(s) are given, "
+            "but the pipeline is run at the session level",
+        ),
+        (
+            AnalysisLevelType.participant,
+            None,
+            "1",
+            "The --session-id flag(s) are given, "
+            "but the pipeline is run at the participant level",
+        ),
+    ],
+)
+def test_check_filter_args_compatibility_error(
+    analysis_level,
+    participant_id,
+    session_id,
+    expected_message,
+    workflow: PipelineWorkflow,
+):
+    workflow.pipeline_step_config.ANALYSIS_LEVEL = analysis_level
+    workflow.participant_id = participant_id
+    workflow.session_id = session_id
+
+    with pytest.raises(InvalidArgumentError, match=re.escape(expected_message)):
+        workflow._check_filter_args_compatibility()
 
 
 @pytest.mark.no_xdist

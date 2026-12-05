@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from functools import cached_property
@@ -41,6 +40,7 @@ from nipoppy.exceptions import (
     ConfigError,
     ContainerError,
     FileOperationError,
+    InvalidArgumentError,
     ReturnCode,
     WorkflowError,
 )
@@ -199,12 +199,10 @@ class BasePipelineWorkflow(BaseDatasetWorkflow, ABC):
         self.run_single_results = None
 
         if not JOBLIB_INSTALLED and self.n_jobs not in (None, 1):
-            logger.error(
+            raise WorkflowError(
                 "An additional dependency is required to enable local parallelization "
-                "with --n-jobs. Install it with: pip install nipoppy[parallel]",
-                extra={"markup": False},
+                "with --n-jobs. Install it with: pip install nipoppy[parallel]"
             )
-            sys.exit(ReturnCode.MISSING_DEPENDENCY)
 
     @cached_property
     def dpaths_to_check(self) -> list[Path]:
@@ -335,7 +333,7 @@ class BasePipelineWorkflow(BaseDatasetWorkflow, ABC):
             )
         fpath_invocation = self.dpath_pipeline_bundle / fname_invocation
         logger.info(f"Loading invocation from {fpath_invocation}")
-        invocation = load_json(fpath_invocation)
+        invocation = load_json(fpath_invocation, allow_json5=True)
 
         invocation = self.study.config.apply_pipeline_variables(
             pipeline_type=self.pipeline_config.PIPELINE_TYPE,
@@ -423,11 +421,6 @@ class BasePipelineWorkflow(BaseDatasetWorkflow, ABC):
     ) -> BasePipelineConfig:
         """Get the config for a pipeline."""
         fpath_config = dpath_pipeline_bundle / self.study.layout.fname_pipeline_config
-        if not fpath_config.exists():
-            raise FileOperationError(
-                f"Pipeline config file not found at {fpath_config} for "
-                f"pipeline: {pipeline_name} {pipeline_version}"
-            )
 
         # NOTE: user-defined substitutions take precedence over the pipeline variables
         pipeline_config_json = self.study.config.apply_pipeline_variables(
@@ -600,6 +593,7 @@ class BasePipelineWorkflow(BaseDatasetWorkflow, ABC):
         self.check_pipeline_version()
         self._check_pipeline_variables()
         self.check_pipeline_step()
+        self._check_filter_args_compatibility()
 
         for dpath in self.dpaths_to_check:
             fileops.mkdir(dpath, dry_run=self.dry_run)
@@ -687,6 +681,30 @@ class BasePipelineWorkflow(BaseDatasetWorkflow, ABC):
             self._write_subcohort_to_file(participants_sessions)
         else:
             self._run_locally(participants_sessions)
+
+    def _check_filter_args_compatibility(self):
+        """Warn if participant/session ID filters cannot be applied."""
+        analysis_level = self.pipeline_step_config.ANALYSIS_LEVEL
+        ignored_flags = []
+        if self.participant_id is not None and analysis_level in (
+            AnalysisLevelType.group,
+            AnalysisLevelType.session,
+        ):
+            ignored_flags.append("--participant-id")
+        if self.session_id is not None and analysis_level in (
+            AnalysisLevelType.group,
+            AnalysisLevelType.participant,
+        ):
+            ignored_flags.append("--session-id")
+
+        if len(ignored_flags) > 0:
+            raise InvalidArgumentError(
+                (
+                    f"The {' and '.join(ignored_flags)} flag(s) are given, "
+                    f"but the pipeline is run at the {analysis_level.value} level"
+                ),
+                hint="Remove the incompatible flag(s)",
+            )
 
     def run_main(self):
         """Run the pipeline."""
